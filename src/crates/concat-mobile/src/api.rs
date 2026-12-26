@@ -89,6 +89,22 @@ pub struct McpServerStatus {
     pub active_connections: u32,
     /// Base MCP URL (`http://<address>/mcp`), or empty when not running.
     pub url: String,
+    /// Whether at least one client has made a valid request or opened a session.
+    pub connected: bool,
+    /// Number of active MCP sessions.
+    pub active_sessions: u32,
+    /// Total number of valid MCP JSON-RPC requests handled.
+    pub total_requests: u64,
+    /// Total number of failed authentication attempts.
+    pub auth_failures: u64,
+    /// Name of the last MCP client that initialized a session.
+    pub last_client: String,
+    /// Unix epoch milliseconds of the last valid request/activity.
+    pub last_seen_ms: u64,
+    /// Last authentication error message, if any.
+    pub last_auth_error: String,
+    /// Unix epoch milliseconds of the last authentication error.
+    pub last_auth_error_ms: u64,
 }
 
 struct McpState {
@@ -214,6 +230,14 @@ impl EditorApi {
                 token: String::new(),
                 active_connections: 0,
                 url: String::new(),
+                connected: false,
+                active_sessions: 0,
+                total_requests: 0,
+                auth_failures: 0,
+                last_client: String::new(),
+                last_seen_ms: 0,
+                last_auth_error: String::new(),
+                last_auth_error_ms: 0,
             },
         }
     }
@@ -234,13 +258,22 @@ impl EditorApi {
 fn status_from_server(server: &concat_mcp::HttpServer) -> McpServerStatus {
     let address = server.address();
     let connect = concat_server::loopback(address);
+    let stats = server.stats();
     McpServerStatus {
         running: true,
         port: address.port(),
         address: address.to_string(),
         token: server.token(),
-        active_connections: server.active_connections() as u32,
+        active_connections: stats.active_connections as u32,
         url: format!("http://{connect}/mcp"),
+        connected: stats.total_requests > 0 || stats.active_sessions > 0,
+        active_sessions: stats.active_sessions as u32,
+        total_requests: stats.total_requests,
+        auth_failures: stats.auth_failures,
+        last_client: stats.last_client,
+        last_seen_ms: stats.last_seen_ms,
+        last_auth_error: stats.last_auth_error,
+        last_auth_error_ms: stats.last_auth_error_ms,
     }
 }
 

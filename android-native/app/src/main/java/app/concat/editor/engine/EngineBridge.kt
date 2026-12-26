@@ -27,6 +27,14 @@ data class McpStatus(
     val token: String,
     val activeConnections: Int,
     val url: String,
+    val connected: Boolean = false,
+    val activeSessions: Int = 0,
+    val totalRequests: Long = 0L,
+    val authFailures: Long = 0L,
+    val lastClient: String = "",
+    val lastSeenMs: Long = 0L,
+    val lastAuthError: String = "",
+    val lastAuthErrorMs: Long = 0L,
     val supported: Boolean = true,
 )
 

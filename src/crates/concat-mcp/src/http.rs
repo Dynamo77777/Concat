@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -64,6 +64,44 @@ impl Default for HttpConfig {
     }
 }
 
+/// Live telemetry for the HTTP MCP server.
+#[derive(Clone, Debug, Default)]
+pub struct HttpStats {
+    /// Number of currently active HTTP connections.
+    pub active_connections: usize,
+    /// Number of active MCP sessions.
+    pub active_sessions: usize,
+    /// Total number of valid MCP JSON-RPC requests handled.
+    pub total_requests: u64,
+    /// Total number of failed authentication attempts.
+    pub auth_failures: u64,
+    /// Name of the last MCP client that initialized a session.
+    pub last_client: String,
+    /// Unix epoch milliseconds of the last valid request/activity.
+    pub last_seen_ms: u64,
+    /// Last authentication error message, if any.
+    pub last_auth_error: String,
+    /// Unix epoch milliseconds of the last authentication error.
+    pub last_auth_error_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Telemetry {
+    total_requests: u64,
+    auth_failures: u64,
+    last_client: String,
+    last_seen_ms: u64,
+    last_auth_error: String,
+    last_auth_error_ms: u64,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[derive(Clone)]
 struct Shared {
     backend: Arc<Mutex<Box<dyn Backend>>>,
@@ -74,12 +112,64 @@ struct Shared {
     sessions: Arc<Mutex<HashMap<String, SseSession>>>,
     next_session: Arc<AtomicU64>,
     max_connections: usize,
+    telemetry: Arc<Mutex<Telemetry>>,
 }
 
 #[derive(Clone)]
 struct SseSession {
     sender: Sender<Value>,
     cancels: Arc<Mutex<crate::protocol::Cancels>>,
+}
+
+impl Shared {
+    fn telemetry_mut(&self) -> std::sync::MutexGuard<'_, Telemetry> {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn record_auth_failure(&self) {
+        let mut telemetry = self.telemetry_mut();
+        telemetry.auth_failures += 1;
+        telemetry.last_auth_error =
+            "401 Unauthorized (invalid or missing Bearer token)".to_owned();
+        telemetry.last_auth_error_ms = now_epoch_ms();
+    }
+
+    fn record_auth_success(&self) {
+        let mut telemetry = self.telemetry_mut();
+        telemetry.last_auth_error.clear();
+        telemetry.last_auth_error_ms = 0;
+        telemetry.last_seen_ms = now_epoch_ms();
+    }
+
+    fn record_request(&self, message: &Value) {
+        let now = now_epoch_ms();
+        let client = if message.get("method").and_then(Value::as_str) == Some("initialize") {
+            message
+                .pointer("/params/clientInfo/name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let mut telemetry = self.telemetry_mut();
+        telemetry.total_requests += 1;
+        telemetry.last_seen_ms = now;
+        telemetry.last_auth_error.clear();
+        telemetry.last_auth_error_ms = 0;
+        if let Some(client) = client {
+            telemetry.last_client = client;
+        }
+    }
+
+    fn record_sse_open(&self) {
+        let mut telemetry = self.telemetry_mut();
+        telemetry.last_seen_ms = now_epoch_ms();
+        telemetry.last_auth_error.clear();
+        telemetry.last_auth_error_ms = 0;
+    }
 }
 
 /// A running MCP HTTP server.
@@ -91,6 +181,8 @@ pub struct HttpServer {
     listener: Option<TcpListener>,
     thread: Option<JoinHandle<()>>,
     backend: Arc<Mutex<Box<dyn Backend>>>,
+    sessions: Arc<Mutex<HashMap<String, SseSession>>>,
+    telemetry: Arc<Mutex<Telemetry>>,
 }
 
 impl HttpServer {
@@ -124,12 +216,15 @@ impl HttpServer {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             next_session: Arc::new(AtomicU64::new(1)),
             max_connections: config.max_connections.max(1),
+            telemetry: Arc::new(Mutex::new(Telemetry::default())),
         };
 
         let stop = Arc::clone(&shared.stop);
         let active = Arc::clone(&shared.active);
         let token_lock = Arc::clone(&shared.token);
         let backend_arc = Arc::clone(&shared.backend);
+        let sessions = Arc::clone(&shared.sessions);
+        let telemetry = Arc::clone(&shared.telemetry);
         let listener_for_thread = listener
             .try_clone()
             .map_err(|error| format!("could not clone listener: {error}"))?;
@@ -146,6 +241,8 @@ impl HttpServer {
             listener: Some(listener),
             thread: Some(thread),
             backend: backend_arc,
+            sessions,
+            telemetry,
         })
     }
 
@@ -185,6 +282,20 @@ impl HttpServer {
     /// Number of currently active connections.
     pub fn active_connections(&self) -> usize {
         self.active.load(Ordering::Relaxed)
+    }
+
+    /// Live connection, request and authentication telemetry.
+    pub fn stats(&self) -> HttpStats {
+        let telemetry = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        HttpStats {
+            active_connections: self.active_connections(),
+            active_sessions: self.sessions.lock().map(|s| s.len()).unwrap_or(0),
+            ..telemetry
+        }
     }
 
     /// Stops the server and waits for the accept loop.
@@ -299,22 +410,31 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<(), Strin
     let ok = presented
         .as_deref()
         .is_some_and(|presented| concat_server::constant_time_eq(presented.as_bytes(), expected.as_bytes()));
+    // Loopback clients still need the Bearer/X-API-Key token, but must never
+    // be locked out with 429 after local wrong-token probes.
+    let throttled = !peer_ip.is_loopback();
     if ok {
-        shared.throttle.succeeded(peer);
-    } else {
-        if let Some(wait) = shared.throttle.wait(peer) {
-            return write_response(
-                stream,
-                429,
-                "Too Many Requests",
-                &[
-                    ("Content-Type", "text/plain; charset=utf-8"),
-                    ("Retry-After", &wait.as_secs().max(1).to_string()),
-                ],
-                b"too many failed authentication attempts",
-            );
+        if throttled {
+            shared.throttle.succeeded(peer);
         }
-        shared.throttle.failed(peer);
+        shared.record_auth_success();
+    } else {
+        shared.record_auth_failure();
+        if throttled {
+            if let Some(wait) = shared.throttle.wait(peer) {
+                return write_response(
+                    stream,
+                    429,
+                    "Too Many Requests",
+                    &[
+                        ("Content-Type", "text/plain; charset=utf-8"),
+                        ("Retry-After", &wait.as_secs().max(1).to_string()),
+                    ],
+                    b"too many failed authentication attempts",
+                );
+            }
+            shared.throttle.failed(peer);
+        }
         return write_response(
             stream,
             401,
@@ -592,6 +712,7 @@ fn handle_streamable_post(
             );
         }
     };
+    shared.record_request(&message);
     let is_notification = is_notification(&message);
     let wants_sse = request
         .headers
@@ -694,6 +815,7 @@ fn handle_streamable_post(
 }
 
 fn handle_legacy_sse(mut stream: TcpStream, shared: &Shared) -> Result<(), String> {
+    shared.record_sse_open();
     let session_id = next_session_id(shared);
     let (tx, rx): (Sender<Value>, Receiver<Value>) = mpsc::channel();
     {
@@ -793,6 +915,7 @@ fn handle_legacy_messages(
             );
         }
     };
+    shared.record_request(&message);
     // Accept first, process async.
     write_response(stream, 202, "Accepted", &[], b"")?;
 
@@ -996,6 +1119,51 @@ mod tests {
             &[("Host", "localhost"), ("Authorization", "Bearer wrong-token-000000")],
         );
         assert_eq!(status, 401);
+    }
+
+    #[test]
+    fn loopback_never_throttles_and_tracks_telemetry() {
+        let server = start_server();
+        let body = jsonrpc_request(1, "tools/list", json!({}));
+        for _ in 0..6 {
+            let (status, _, _) = send_http(
+                server.address(),
+                "POST /mcp HTTP/1.1",
+                &body,
+                &[("Host", "localhost"), ("Authorization", "Bearer wrong-token-000000")],
+            );
+            assert_eq!(status, 401, "loopback must get 401, never 429");
+        }
+        let stats = server.stats();
+        assert_eq!(stats.auth_failures, 6);
+        assert_eq!(
+            stats.last_auth_error,
+            "401 Unauthorized (invalid or missing Bearer token)"
+        );
+        assert!(stats.last_auth_error_ms > 0);
+        assert_eq!(stats.total_requests, 0);
+        assert!(stats.last_client.is_empty());
+
+        let init = jsonrpc_request(1, "initialize", json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "claude-desktop", "version": "1"}
+        }));
+        let (status, _, _) = send_http(
+            server.address(),
+            "POST /mcp HTTP/1.1",
+            &init,
+            &[("Host", "localhost"), ("Authorization", "Bearer test-token-1234567890")],
+        );
+        assert_eq!(status, 200);
+        let stats = server.stats();
+        assert_eq!(stats.auth_failures, 6);
+        assert_eq!(stats.total_requests, 1);
+        assert_eq!(stats.last_client, "claude-desktop");
+        assert!(stats.last_seen_ms > 0);
+        assert_eq!(stats.last_auth_error, "");
+        assert_eq!(stats.last_auth_error_ms, 0);
+        assert_eq!(stats.active_sessions, 1);
     }
 
     #[test]
@@ -1210,7 +1378,7 @@ mod tests {
     fn valid_token_is_not_blocked_after_failed_attempts() {
         let server = start_server();
         let body = jsonrpc_request(1, "tools/list", json!({}));
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (status, _, _) = send_http(
                 server.address(),
                 "POST /mcp HTTP/1.1",
@@ -1219,16 +1387,8 @@ mod tests {
             );
             assert_eq!(status, 401);
         }
-        // Further bad attempts are throttled with 429.
-        let (status, _, _) = send_http(
-            server.address(),
-            "POST /mcp HTTP/1.1",
-            &body,
-            &[("Host", "localhost"), ("Authorization", "Bearer wrong-token-000000")],
-        );
-        assert_eq!(status, 429);
 
-        // Valid token still succeeds and clears throttle.
+        // Valid token on loopback always succeeds.
         let (status, _, _) = send_http(
             server.address(),
             "POST /mcp HTTP/1.1",
@@ -1236,6 +1396,16 @@ mod tests {
             &[("Host", "localhost"), ("Authorization", "Bearer test-token-1234567890")],
         );
         assert_eq!(status, 200);
+
+        // Non-loopback peers are throttled after repeated bad tokens, and cleared on valid auth.
+        let throttle = Throttle::default();
+        let remote = Peer::Ip("192.0.2.10".parse().unwrap());
+        for _ in 0..4 {
+            throttle.failed(remote);
+        }
+        assert!(throttle.wait(remote).is_some());
+        throttle.succeeded(remote);
+        assert!(throttle.wait(remote).is_none());
     }
 
     #[test]

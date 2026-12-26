@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import app.concat.editor.MainActivity
 import app.concat.editor.R
 import app.concat.editor.concat
+import app.concat.editor.mcp.McpUiState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,14 +47,14 @@ class McpService : Service() {
         }
         channel()
         val state = mcp.state.value
-        startInForeground(buildNotification(state.url.ifBlank { getString(R.string.phoneSettings_mcpServer) }, state.running))
+        startInForeground(buildNotification(state, state.running))
         if (watching == null) {
             watching = scope.launch {
                 mcp.state.collect { s ->
                     if (!s.running) {
                         stopForegroundAndSelf()
                     } else {
-                        notify(buildNotification(s.url.ifBlank { getString(R.string.phoneSettings_mcpServer) }, true))
+                        notify(buildNotification(s, true))
                     }
                 }
             }
@@ -99,17 +100,23 @@ class McpService : Service() {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    private fun buildNotification(url: String, running: Boolean): Notification =
-        NotificationCompat.Builder(this, CHANNEL)
+    private fun buildNotification(state: McpUiState, running: Boolean): Notification {
+        val text = when {
+            !running -> getString(R.string.phoneSettings_mcpStopped)
+            state.connected -> "${getString(R.string.phoneSettings_mcpConnected)} · ${state.url}"
+            else -> state.url.ifBlank { getString(R.string.phoneSettings_mcpServer) }
+        }
+        return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle(getString(R.string.phoneSettings_mcpServer))
-            .setContentText(if (running) url else getString(R.string.phoneSettings_mcpStopped))
+            .setContentText(text)
             .setOngoing(running)
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp())
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.phoneSettings_mcpStop), stopAction())
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
+    }
 
     private fun channel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

@@ -6,8 +6,11 @@ import app.concat.editor.engine.EngineBridge
 import app.concat.editor.engine.McpStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -21,6 +24,14 @@ data class McpUiState(
     val url: String = "",
     val token: String = "",
     val activeConnections: Int = 0,
+    val connected: Boolean = false,
+    val activeSessions: Int = 0,
+    val totalRequests: Long = 0L,
+    val authFailures: Long = 0L,
+    val lastClient: String = "",
+    val lastSeenMs: Long = 0L,
+    val lastAuthError: String = "",
+    val lastAuthErrorMs: Long = 0L,
     val error: String? = null,
 )
 
@@ -31,6 +42,7 @@ class McpManager(
     private val scope: CoroutineScope,
 ) {
     private val prefs = context.getSharedPreferences("app.concat.editor.mcp", Context.MODE_PRIVATE)
+    private var pollJob: Job? = null
 
     private val _state = MutableStateFlow(
         McpUiState(
@@ -61,7 +73,9 @@ class McpManager(
                     .apply()
                 _state.value = status.toUiState(allowLan = allowLan, error = null)
                 ContextCompat.startForegroundService(context, McpService.intent(context))
+                startPolling()
             } catch (e: Exception) {
+                stopPolling()
                 _state.value = _state.value.copy(
                     running = false,
                     port = port,
@@ -73,11 +87,25 @@ class McpManager(
     }
 
     fun stop() {
+        stopPolling()
         scope.launch {
             try {
                 withContext(Dispatchers.Default) { engine.stopMcpServer() }
                 prefs.edit().putBoolean(KEY_ENABLED, false).apply()
-                _state.value = _state.value.copy(running = false, activeConnections = 0, url = "", error = null)
+                _state.value = _state.value.copy(
+                    running = false,
+                    activeConnections = 0,
+                    url = "",
+                    connected = false,
+                    activeSessions = 0,
+                    totalRequests = 0L,
+                    authFailures = 0L,
+                    lastClient = "",
+                    lastSeenMs = 0L,
+                    lastAuthError = "",
+                    lastAuthErrorMs = 0L,
+                    error = null,
+                )
             } catch (e: Exception) {
                 _state.value = _state.value.copy(error = e.message ?: e.toString())
             } finally {
@@ -102,22 +130,40 @@ class McpManager(
     }
 
     fun refreshStatus() {
-        scope.launch {
-            try {
-                val status = withContext(Dispatchers.Default) { engine.mcpServerStatus() }
-                val allowLan = prefs.getBoolean(KEY_ALLOW_LAN, _state.value.allowLan)
-                if (status.token.isNotBlank()) {
-                    prefs.edit().putString(KEY_TOKEN, status.token).apply()
-                }
-                _state.value = status.toUiState(allowLan = allowLan, error = _state.value.error)
-                if (!status.running) {
-                    context.stopService(McpService.intent(context))
-                }
-            } catch (e: Exception) {
-                // Keep previous state but surface error; unsupported engines report via status.
-                _state.value = _state.value.copy(error = e.message ?: e.toString())
+        scope.launch { refresh() }
+    }
+
+    private suspend fun refresh() {
+        try {
+            val status = withContext(Dispatchers.Default) { engine.mcpServerStatus() }
+            val allowLan = prefs.getBoolean(KEY_ALLOW_LAN, _state.value.allowLan)
+            if (status.token.isNotBlank()) {
+                prefs.edit().putString(KEY_TOKEN, status.token).apply()
+            }
+            _state.value = status.toUiState(allowLan = allowLan, error = _state.value.error)
+            if (!status.running) {
+                stopPolling()
+                context.stopService(McpService.intent(context))
+            }
+        } catch (e: Exception) {
+            // Keep previous state but surface error; unsupported engines report via status.
+            _state.value = _state.value.copy(error = e.message ?: e.toString())
+        }
+    }
+
+    private fun startPolling() {
+        stopPolling()
+        pollJob = scope.launch {
+            while (isActive) {
+                delay(POLL_INTERVAL_MS)
+                refresh()
             }
         }
+    }
+
+    private fun stopPolling() {
+        pollJob?.cancel()
+        pollJob = null
     }
 
     fun restoreIfEnabled() {
@@ -154,6 +200,14 @@ class McpManager(
         url = url,
         token = token,
         activeConnections = activeConnections,
+        connected = connected,
+        activeSessions = activeSessions,
+        totalRequests = totalRequests,
+        authFailures = authFailures,
+        lastClient = lastClient,
+        lastSeenMs = lastSeenMs,
+        lastAuthError = lastAuthError,
+        lastAuthErrorMs = lastAuthErrorMs,
         error = error,
     )
 
@@ -162,5 +216,6 @@ class McpManager(
         private const val KEY_PORT = "port"
         private const val KEY_ALLOW_LAN = "allowLan"
         private const val KEY_TOKEN = "token"
+        private const val POLL_INTERVAL_MS = 1500L
     }
 }

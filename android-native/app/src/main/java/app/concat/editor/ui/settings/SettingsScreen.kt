@@ -15,6 +15,7 @@ import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -25,9 +26,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
@@ -362,6 +365,39 @@ private fun McpSection(model: SettingsViewModel) {
         }
 
         if (mcp.running) {
+            val dotColor = when {
+                mcp.connected && mcp.lastAuthError.isEmpty() -> Palette.accent
+                mcp.lastAuthError.isNotEmpty() -> Palette.danger
+                else -> Palette.muted
+            }
+            val connectionLabel = when {
+                mcp.lastAuthError.isNotEmpty() -> stringResource(R.string.phoneSettings_mcpAuthError)
+                mcp.connected -> stringResource(R.string.phoneSettings_mcpConnected)
+                else -> stringResource(R.string.phoneSettings_mcpWaiting)
+            }
+            val connectionDetail = when {
+                mcp.lastAuthError.isNotEmpty() ->
+                    stringResource(R.string.phoneSettings_mcpAuthFailures, mcp.authFailures)
+                mcp.connected && mcp.lastClient.isNotEmpty() ->
+                    stringResource(R.string.phoneSettings_mcpConnectedClient, mcp.lastClient, mcp.totalRequests)
+                mcp.connected ->
+                    stringResource(R.string.phoneSettings_mcpConnectedRequests, mcp.totalRequests)
+                else -> null
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Palette.raised).padding(10.dp),
+            ) {
+                Box(Modifier.size(10.dp).clip(CircleShape).background(dotColor))
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(connectionLabel, color = dotColor, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                    connectionDetail?.let {
+                        Text(it, color = Palette.muted, fontSize = 12.sp)
+                    }
+                }
+            }
+
             Text(stringResource(R.string.phoneSettings_mcpAddress, mcp.url), color = Palette.text, fontSize = 12.sp)
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

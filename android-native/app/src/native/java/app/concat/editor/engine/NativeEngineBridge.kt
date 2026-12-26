@@ -88,6 +88,14 @@ private fun uniffi.concat_mobile.McpServerStatus.toMcpStatus(): McpStatus = McpS
     token = token,
     activeConnections = activeConnections.toInt(),
     url = url,
+    connected = connected,
+    activeSessions = activeSessions.toInt(),
+    totalRequests = totalRequests.toLong(),
+    authFailures = authFailures.toLong(),
+    lastClient = lastClient,
+    lastSeenMs = lastSeenMs.toLong(),
+    lastAuthError = lastAuthError,
+    lastAuthErrorMs = lastAuthErrorMs.toLong(),
     supported = true,
 )
 

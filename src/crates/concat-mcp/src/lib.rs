@@ -25,7 +25,7 @@ pub mod summary;
 pub mod tools;
 
 pub use backend::{Backend, Headless, Mode, Window};
-pub use http::{HttpConfig, HttpServer};
+pub use http::{HttpConfig, HttpServer, HttpStats};
 
 /// Serves MCP on standard input and output until the client closes its
 /// end, through the backend `mode` picks. Logs to standard error, which
