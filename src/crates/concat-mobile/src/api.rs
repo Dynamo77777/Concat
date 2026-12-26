@@ -851,4 +851,3 @@ mod tests {
         assert!(std::fs::metadata(&output).is_ok_and(|file| file.len() > 0));
     }
 }
-}
