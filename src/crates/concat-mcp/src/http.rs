@@ -294,7 +294,12 @@ impl HttpServer {
         HttpStats {
             active_connections: self.active_connections(),
             active_sessions: self.sessions.lock().map(|s| s.len()).unwrap_or(0),
-            ..telemetry
+            total_requests: telemetry.total_requests,
+            auth_failures: telemetry.auth_failures,
+            last_client: telemetry.last_client,
+            last_seen_ms: telemetry.last_seen_ms,
+            last_auth_error: telemetry.last_auth_error,
+            last_auth_error_ms: telemetry.last_auth_error_ms,
         }
     }
 
