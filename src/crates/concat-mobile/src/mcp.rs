@@ -74,10 +74,7 @@ fn writable_paths(request: &Request) -> Vec<&str> {
             output: Some(output),
             ..
         } => vec![output.as_str()],
-        Request::ProjectCover {
-            output: Some(output),
-            ..
-        } => vec![output.as_str()],
+        Request::ProjectCover { output, .. } => vec![output.as_str()],
         _ => Vec::new(),
     }
 }
