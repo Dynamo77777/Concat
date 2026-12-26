@@ -9,6 +9,7 @@ import app.concat.editor.api.ConcatApi
 import app.concat.editor.engine.EngineBridge
 import app.concat.editor.engine.EngineFactory
 import app.concat.editor.export.ExportManager
+import app.concat.editor.mcp.McpManager
 import app.concat.editor.media.MediaCache
 import app.concat.editor.models.ModelStore
 import app.concat.editor.ui.settings.AppLanguage
@@ -34,6 +35,7 @@ class ConcatApplication : Application() {
     val models: ModelStore by lazy { ModelStore(this, api, scope) }
     /** The timeline's filmstrips and waveforms, cached in memory. */
     val media: MediaCache by lazy { MediaCache(api, scope) }
+    val mcp: McpManager by lazy { McpManager(this, engine.getOrThrow(), projectsDir, scope) }
 
     /**
      * Where new projects are made: "Concat" in the app's folder on shared

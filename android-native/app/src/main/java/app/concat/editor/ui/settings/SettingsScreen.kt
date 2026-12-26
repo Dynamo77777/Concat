@@ -16,6 +16,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,11 +29,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,6 +50,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -56,6 +64,7 @@ import app.concat.editor.BuildConfig
 import app.concat.editor.api.ModelInfo
 import app.concat.editor.api.VersionInfo
 import app.concat.editor.concat
+import app.concat.editor.mcp.McpUiState
 import app.concat.editor.models.sizeLabel
 import app.concat.editor.ui.Palette
 import app.concat.editor.ui.editor.ModelFacts
@@ -68,12 +77,14 @@ import kotlinx.coroutines.launch
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application.concat
     val models = app.models
+    val mcp = app.mcp
     val fake get() = app.api.engine.isFake
     private val _version = MutableStateFlow<VersionInfo?>(null)
     val version: StateFlow<VersionInfo?> = _version
 
     fun load() {
         models.refresh()
+        mcp.refreshStatus()
         viewModelScope.launch {
             _version.value = try {
                 app.api.version()
@@ -119,6 +130,8 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
                 ModelRow(info, models.downloads[info.id]?.fraction, onDownload = { model.models.download(info) }, onDelete = { deleting = info })
             }
             if (!models.loaded) item { Text(stringResource(R.string.phoneCommon_loading), color = Palette.muted, fontSize = 12.sp) }
+            item { Heading(stringResource(R.string.phoneSettings_mcpServer)) }
+            item { McpSection(model) }
             item { Heading(stringResource(R.string.settings_about)) }
             item {
                 Column(
@@ -281,4 +294,124 @@ private fun shareLatestLog(context: Context): Boolean {
     send.clipData = ClipData.newRawUri(newest.name, uri)
     context.startActivity(Intent.createChooser(send, context.getString(R.string.phoneSettings_shareLog)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     return true
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun McpSection(model: SettingsViewModel) {
+    val mcp by model.mcp.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var portText by remember(mcp.port, mcp.running) { mutableStateOf(mcp.port.toString()) }
+    var showToken by remember { mutableStateOf(false) }
+
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Palette.surface).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (mcp.running) stringResource(R.string.phoneSettings_mcpEnabled) else stringResource(R.string.phoneSettings_mcpDisabled),
+                    color = Palette.text,
+                    fontWeight = FontWeight.Medium,
+                )
+                val status = when {
+                    !mcp.supported -> stringResource(R.string.phoneSettings_mcpUnavailable)
+                    mcp.error != null -> mcp.error ?: ""
+                    mcp.running -> stringResource(R.string.phoneSettings_mcpListening, mcp.url, mcp.activeConnections)
+                    else -> stringResource(R.string.phoneSettings_mcpOff)
+                }
+                Text(status, color = if (mcp.error != null) Palette.danger else Palette.muted, fontSize = 12.sp)
+            }
+            Switch(
+                checked = mcp.running,
+                enabled = mcp.supported,
+                onCheckedChange = { enabled ->
+                    if (enabled) {
+                        val port = portText.toIntOrNull()?.coerceIn(1, 65535) ?: mcp.port
+                        model.mcp.start(port = port, allowLan = mcp.allowLan)
+                    } else {
+                        model.mcp.stop()
+                    }
+                },
+            )
+        }
+
+        OutlinedTextField(
+            value = portText,
+            onValueChange = { value -> portText = value.filter { it.isDigit() }.take(5) },
+            label = { Text(stringResource(R.string.phoneSettings_mcpPort)) },
+            singleLine = true,
+            enabled = !mcp.running,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.phoneSettings_mcpLan), color = Palette.text, fontSize = 14.sp)
+                if (mcp.allowLan) {
+                    Text(stringResource(R.string.settings_exposedAddressWarning), color = Palette.muted, fontSize = 11.sp)
+                }
+            }
+            Switch(
+                checked = mcp.allowLan,
+                enabled = !mcp.running,
+                onCheckedChange = { allow -> model.mcp.setAllowLan(allow) },
+            )
+        }
+
+        if (mcp.running) {
+            Text(stringResource(R.string.phoneSettings_mcpAddress, mcp.url), color = Palette.text, fontSize = 12.sp)
+
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { copyText(context, "MCP URL", mcp.url) }) {
+                    Text(stringResource(R.string.phoneSettings_mcpCopyurl))
+                }
+                OutlinedButton(onClick = {
+                    val config = mcpClientConfig(mcp.url, mcp.token)
+                    copyText(context, "MCP config", config)
+                }) {
+                    Text(stringResource(R.string.phoneSettings_mcpCopyconfig))
+                }
+            }
+
+            OutlinedTextField(
+                value = mcp.token,
+                onValueChange = {},
+                readOnly = true,
+                label = { Text(stringResource(R.string.phoneSettings_mcpToken)) },
+                singleLine = true,
+                visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { showToken = !showToken }) {
+                    Text(stringResource(if (showToken) R.string.phoneSettings_mcpHidetoken else R.string.phoneSettings_mcpShowtoken))
+                }
+                TextButton(onClick = { copyText(context, "MCP token", mcp.token) }) {
+                    Text(stringResource(R.string.phoneSettings_mcpCopytoken))
+                }
+                TextButton(onClick = { model.mcp.rotateToken() }) {
+                    Text(stringResource(R.string.phoneSettings_mcpRotateToken))
+                }
+            }
+        }
+
+        mcp.error?.let { message ->
+            Text(message, color = Palette.danger, fontSize = 12.sp)
+            TextButton(onClick = model.mcp::dismissError) { Text(stringResource(R.string.phoneCommon_ok)) }
+        }
+    }
+}
+
+private fun copyText(context: Context, label: String, value: String) {
+    context.getSystemService(android.content.ClipboardManager::class.java)
+        .setPrimaryClip(ClipData.newPlainText(label, value))
+}
+
+private fun mcpClientConfig(url: String, token: String): String {
+    val escapedUrl = url.replace("\\", "\\\\").replace("\"", "\\\"")
+    val escapedToken = token.replace("\\", "\\\\").replace("\"", "\\\"")
+    return """{"mcpServers":{"concat":{"type":"http","url":"$escapedUrl","headers":{"Authorization":"Bearer $escapedToken"}}}}"""
 }

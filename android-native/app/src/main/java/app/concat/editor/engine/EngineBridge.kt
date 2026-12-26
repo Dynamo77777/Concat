@@ -20,6 +20,16 @@ import kotlinx.coroutines.flow.SharedFlow
  * except [PreviewBridge.attachSurface] and [PreviewBridge.detachSurface],
  * which belong to the SurfaceHolder callbacks that must wait for them.
  */
+data class McpStatus(
+    val running: Boolean,
+    val port: Int,
+    val address: String,
+    val token: String,
+    val activeConnections: Int,
+    val url: String,
+    val supported: Boolean = true,
+)
+
 interface EngineBridge {
     /** True for the in-memory stand-in. */
     val isFake: Boolean
@@ -32,6 +42,11 @@ interface EngineBridge {
 
     /** The picture and sound of an open project. */
     fun preview(projectPath: String): PreviewBridge
+
+    fun startMcpServer(port: Int, allowLan: Boolean, token: String?, writableRoots: List<String>): McpStatus
+    fun stopMcpServer()
+    fun mcpServerStatus(): McpStatus
+    fun rotateMcpToken(): String
 }
 
 /** One project's picture and sound. */

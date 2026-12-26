@@ -74,6 +74,27 @@ class FakeEngineBridge(context: Context) : EngineBridge {
 
     override fun preview(projectPath: String): PreviewBridge = FakePreview(this, projectPath)
 
+    override fun startMcpServer(port: Int, allowLan: Boolean, token: String?, writableRoots: List<String>): McpStatus {
+        throw UnsupportedOperationException("MCP server requires the native engine")
+    }
+
+    override fun stopMcpServer() {
+    }
+
+    override fun mcpServerStatus(): McpStatus = McpStatus(
+        running = false,
+        port = 0,
+        address = "127.0.0.1",
+        token = "",
+        activeConnections = 0,
+        url = "",
+        supported = false,
+    )
+
+    override fun rotateMcpToken(): String {
+        throw UnsupportedOperationException("MCP server requires the native engine")
+    }
+
     private fun error(code: String, message: String) =
         JSONObject().put("error", JSONObject().put("code", code).put("message", message)).toString()
 

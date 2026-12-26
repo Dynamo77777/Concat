@@ -20,6 +20,7 @@ object Palette {
     val accent get() = ConcatColors.accent
     val text get() = ConcatColors.fg
     val muted get() = ConcatColors.fgMuted
+    val danger get() = Color(0xFFFF453A)
 
     fun clip(kind: ClipKind): Color = KindColors.of(kind).color
 }

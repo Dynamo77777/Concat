@@ -77,18 +77,41 @@ fn supported() -> Vec<&'static str> {
     std::iter::once(MODERN).chain(LEGACY).collect()
 }
 
-/// The one writer of the output stream: a line and a flush, under a lock,
-/// so a progress notification from a tool never lands inside a reply.
+/// The one writer of output: messages sent as JSON values.
+///
+/// Used by both stdio (one JSON line per message) and HTTP (SSE events / JSON
+/// responses). The sink is called under a lock so a progress notification never
+/// lands inside another message.
 #[derive(Clone)]
-struct Output(Arc<Mutex<Box<dyn Write + Send>>>);
+pub(crate) struct Output(Arc<Mutex<OutputSink>>);
+
+enum OutputSink {
+    Writer(Box<dyn Write + Send>),
+    Channel(std::sync::mpsc::Sender<Value>),
+}
 
 impl Output {
-    fn send(&self, message: &Value) {
+    fn writer(writer: impl Write + Send + 'static) -> Output {
+        Output(Arc::new(Mutex::new(OutputSink::Writer(Box::new(writer)))))
+    }
+
+    pub(crate) fn channel(sender: std::sync::mpsc::Sender<Value>) -> Output {
+        Output(Arc::new(Mutex::new(OutputSink::Channel(sender))))
+    }
+
+    pub(crate) fn send(&self, message: &Value) {
         if let Ok(mut out) = self.0.lock() {
-            // A line, never more: serde_json escapes the newlines a string
-            // holds, and the compact form has none of its own.
-            let _ = writeln!(out, "{message}");
-            let _ = out.flush();
+            match &mut *out {
+                OutputSink::Writer(writer) => {
+                    // A line, never more: serde_json escapes the newlines a string
+                    // holds, and the compact form has none of its own.
+                    let _ = writeln!(writer, "{message}");
+                    let _ = writer.flush();
+                }
+                OutputSink::Channel(sender) => {
+                    let _ = sender.send(message.clone());
+                }
+            }
         }
     }
 }
@@ -96,16 +119,16 @@ impl Output {
 /// Which requests were cancelled: the one running, by its flag, and ones
 /// not yet begun, by id.
 #[derive(Default)]
-struct Cancels {
+pub(crate) struct Cancels {
     running: Option<(String, Arc<AtomicBool>)>,
     early: HashSet<String>,
 }
 
 /// A request handed from the reader to the worker.
-struct Incoming {
-    id: Value,
-    method: String,
-    params: Value,
+pub(crate) struct Incoming {
+    pub(crate) id: Value,
+    pub(crate) method: String,
+    pub(crate) params: Value,
 }
 
 /// Serves MCP on `input` and `output` until `input` ends, with `backend`
@@ -116,7 +139,7 @@ pub fn serve(
     output: impl Write + Send + 'static,
     mut backend: Box<dyn Backend>,
 ) {
-    let output = Output(Arc::new(Mutex::new(Box::new(output))));
+    let output = Output::writer(output);
     let cancels: Arc<Mutex<Cancels>> = Arc::default();
     let (requests, queue) = mpsc::channel::<Incoming>();
     let reader = {
@@ -130,14 +153,16 @@ pub fn serve(
         eprintln!("concat mcp: could not start the reader");
         return;
     }
-    let toolbox = Toolbox::new();
     let mut server = Server {
-        toolbox,
+        toolbox: Toolbox::new(),
         output: output.clone(),
         cancels,
     };
     for incoming in queue {
-        server.handle(incoming, backend.as_mut());
+        let reply = server.handle_request(incoming.id, incoming.method, incoming.params, backend.as_mut());
+        if !reply.is_null() {
+            server.output.send(&reply);
+        }
     }
     backend.finish();
 }
@@ -388,20 +413,89 @@ fn modern_version(params: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-struct Server {
-    toolbox: Toolbox,
-    output: Output,
-    cancels: Arc<Mutex<Cancels>>,
+pub(crate) struct Server {
+    pub(crate) toolbox: Toolbox,
+    pub(crate) output: Output,
+    pub(crate) cancels: Arc<Mutex<Cancels>>,
 }
 
 impl Server {
-    fn handle(&mut self, incoming: Incoming, backend: &mut dyn Backend) {
-        let Incoming { id, method, params } = incoming;
+    /// A server that shares a cancellation registry with other handlers.
+    pub(crate) fn with_cancels(toolbox: Toolbox, output: Output, cancels: Arc<Mutex<Cancels>>) -> Server {
+        Server { toolbox, output, cancels }
+    }
+
+    /// Handles a notification without requiring backend access (for `notifications/cancelled`).
+    pub(crate) fn handle_notification(message: &Value, cancels: &Mutex<Cancels>) {
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            let params = message.get("params").unwrap_or(&Value::Null);
+            notification(method, params, cancels);
+        }
+    }
+
+    /// Handles one parsed JSON-RPC message. Returns a reply for requests,
+    /// and `None` for notifications/responses that need no reply.
+    pub(crate) fn handle_message(
+        &mut self,
+        message: Value,
+        backend: &mut dyn Backend,
+    ) -> Option<Value> {
+        let Value::Object(mut message) = message else {
+            return Some(failure(
+                Value::Null,
+                code::INVALID_REQUEST,
+                "a message is one JSON-RPC object; batches are not supported",
+                None,
+            ));
+        };
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let id = message.remove("id");
+        let params = message.remove("params").unwrap_or(Value::Null);
+        match (method, id) {
+            (None, _) => None,
+            (Some(method), None) => {
+                notification(&method, &params, &self.cancels);
+                None
+            }
+            (Some(_), Some(id)) if !(id.is_string() || id.is_i64() || id.is_u64()) => {
+                Some(failure(
+                    Value::Null,
+                    code::INVALID_REQUEST,
+                    "a request's id is a string or an integer",
+                    None,
+                ))
+            }
+            (Some(method), Some(id)) if method == "ping" => {
+                Some(success(&id, json!({}), &params))
+            }
+            (Some(method), Some(id)) => {
+                let reply = self.handle_request(id, method, params, backend);
+                if reply.is_null() { None } else { Some(reply) }
+            }
+        }
+    }
+
+    /// Handles a request and returns its JSON-RPC reply. Cancellation is tracked
+    /// so a `notifications/cancelled` can mark the running request.
+    pub(crate) fn handle_request(
+        &mut self,
+        id: Value,
+        method: String,
+        params: Value,
+        backend: &mut dyn Backend,
+    ) -> Value {
         let key = id.to_string();
         let flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut cancels) = self.cancels.lock() {
             if cancels.early.remove(&key) {
-                return;
+                // Cancelled before it began: per MCP, send nothing.
+                // Return a sentinel that callers can detect? We return a
+                // null-ish marker by using a special shape; HTTP caller will
+                // check flag/cancel state. Easier: represent as "no reply".
+                return Value::Null;
             }
             cancels.running = Some((key, Arc::clone(&flag)));
         }
@@ -409,8 +503,10 @@ impl Server {
         if let Ok(mut cancels) = self.cancels.lock() {
             cancels.running = None;
         }
-        if !flag.load(Ordering::Relaxed) {
-            self.output.send(&reply);
+        if flag.load(Ordering::Relaxed) {
+            Value::Null
+        } else {
+            reply
         }
     }
 

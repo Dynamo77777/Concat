@@ -27,6 +27,7 @@ use concat_host::playback::{ClipSpec, Playback, PlaybackEvents};
 
 mod api;
 mod gpu_guard;
+mod mcp;
 mod preview;
 mod render;
 mod view;

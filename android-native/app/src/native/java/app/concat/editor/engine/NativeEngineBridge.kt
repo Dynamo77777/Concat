@@ -68,7 +68,28 @@ class NativeEngineBridge(context: Context) : EngineBridge {
     override fun call(request: String): String = api.call(request)
 
     override fun preview(projectPath: String): PreviewBridge = NativePreview(api.preview(projectPath))
+
+    override fun startMcpServer(port: Int, allowLan: Boolean, token: String?, writableRoots: List<String>): McpStatus =
+        api.startMcpServer(port.toUShort(), allowLan, token, writableRoots).toMcpStatus()
+
+    override fun stopMcpServer() {
+        api.stopMcpServer()
+    }
+
+    override fun mcpServerStatus(): McpStatus = api.mcpServerStatus().toMcpStatus()
+
+    override fun rotateMcpToken(): String = api.rotateMcpToken()
 }
+
+private fun uniffi.concat_mobile.McpServerStatus.toMcpStatus(): McpStatus = McpStatus(
+    running = running,
+    port = port.toInt(),
+    address = address,
+    token = token,
+    activeConnections = activeConnections.toInt(),
+    url = url,
+    supported = true,
+)
 
 private class NativePreview(private val preview: Preview) : PreviewBridge {
     override fun attachSurface(surface: Surface, width: Int, height: Int, mode: String) {

@@ -70,6 +70,14 @@ pub fn check_token(token: &str) -> Result<(), String> {
     token::check(token)
 }
 
+/// Compares two byte strings in constant time.
+///
+/// Returns `true` only when `presented` has the same length and content as
+/// `expected`, without leaking where the first difference occurs.
+pub fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
+    token::matches(presented, expected)
+}
+
 /// Whether listening on `address` lets other machines in: anything but a
 /// loopback address. A front end warns when this is true; the server
 /// itself allows it, with a token, as a deliberate choice.

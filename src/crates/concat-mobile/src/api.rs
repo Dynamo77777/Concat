@@ -74,10 +74,32 @@ pub fn set_keep_awake(hook: Box<dyn KeepAwake>) {
     concat_host::awake::install(Box::new(move |on| hook.stay_awake(on)));
 }
 
+/// Status of the embedded MCP HTTP server.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct McpServerStatus {
+    /// Whether the server is currently running.
+    pub running: bool,
+    /// Bound TCP port, or 0 when not running.
+    pub port: u16,
+    /// Bound address as `ip:port`, or empty when not running.
+    pub address: String,
+    /// Current bearer token, or empty when not running.
+    pub token: String,
+    /// Number of active HTTP connections.
+    pub active_connections: u32,
+    /// Base MCP URL (`http://<address>/mcp`), or empty when not running.
+    pub url: String,
+}
+
+struct McpState {
+    server: concat_mcp::HttpServer,
+}
+
 /// The editor's API, as the phone app holds it: one per process.
 #[derive(uniffi::Object)]
 pub struct EditorApi {
     api: Arc<Mutex<Api>>,
+    mcp: Mutex<Option<McpState>>,
 }
 
 #[uniffi::export]
@@ -103,6 +125,7 @@ impl EditorApi {
         concat_media::set_hardware_decode(true);
         Arc::new(EditorApi {
             api: Arc::new(Mutex::new(Api::with_dirs(dirs, sink))),
+            mcp: Mutex::new(None),
         })
     }
 
@@ -119,6 +142,105 @@ impl EditorApi {
     /// phone wants: each holds a GPU device and an audio stream.
     pub fn preview(&self, project_path: String) -> Result<Arc<crate::Preview>, crate::MobileError> {
         crate::Preview::open(Arc::clone(&self.api), project_path)
+    }
+
+    /// Starts the embedded MCP HTTP server.
+    ///
+    /// `port` is the TCP port to bind on `127.0.0.1` (or `0.0.0.0` when
+    /// `allow_lan` is true). When `token` is absent/empty, a token is minted.
+    /// `writable_roots` confines write-capable tool requests when non-empty.
+    pub fn start_mcp_server(
+        &self,
+        port: u16,
+        allow_lan: bool,
+        token: Option<String>,
+        writable_roots: Vec<String>,
+    ) -> Result<McpServerStatus, crate::MobileError> {
+        let mut guard = self
+            .mcp
+            .lock()
+            .map_err(|_| crate::MobileError::from("the MCP server lock was poisoned".to_owned()))?;
+        if let Some(state) = guard.as_ref() {
+            return Ok(status_from_server(&state.server));
+        }
+
+        let host = if allow_lan { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
+        let roots = writable_roots
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        let backend = Box::new(crate::mcp::SharedApiBackend::new(
+            Arc::clone(&self.api),
+            roots,
+        ));
+        let server = concat_mcp::HttpServer::start(
+            concat_mcp::HttpConfig {
+                address: std::net::SocketAddr::from((std::net::IpAddr::from(host), port)),
+                token,
+                max_connections: 64,
+            },
+            backend,
+        )
+        .map_err(crate::MobileError::from)?;
+        let status = status_from_server(&server);
+        *guard = Some(McpState { server });
+        Ok(status)
+    }
+
+    /// Stops the embedded MCP HTTP server, if running.
+    pub fn stop_mcp_server(&self) {
+        let mut guard = match self.mcp.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(state) = guard.take() {
+            state.server.stop();
+        }
+    }
+
+    /// Returns the current MCP HTTP server status.
+    pub fn mcp_server_status(&self) -> McpServerStatus {
+        let guard = match self.mcp.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.as_ref() {
+            Some(state) => status_from_server(&state.server),
+            None => McpServerStatus {
+                running: false,
+                port: 0,
+                address: String::new(),
+                token: String::new(),
+                active_connections: 0,
+                url: String::new(),
+            },
+        }
+    }
+
+    /// Rotates the MCP server bearer token.
+    pub fn rotate_mcp_token(&self) -> Result<String, crate::MobileError> {
+        let guard = self
+            .mcp
+            .lock()
+            .map_err(|_| crate::MobileError::from("the MCP server lock was poisoned".to_owned()))?;
+        let Some(state) = guard.as_ref() else {
+            return Err(crate::MobileError::from("MCP server is not running".to_owned()));
+        };
+        state.server.rotate_token().map_err(crate::MobileError::from)
+    }
+}
+
+fn status_from_server(server: &concat_mcp::HttpServer) -> McpServerStatus {
+    let address = server.address();
+    let connect = concat_server::loopback(address);
+    McpServerStatus {
+        running: true,
+        port: address.port(),
+        address: address.to_string(),
+        token: server.token(),
+        active_connections: server.active_connections() as u32,
+        url: format!("http://{connect}/mcp"),
     }
 }
 
@@ -728,4 +850,5 @@ mod tests {
         assert_eq!(ended["event"], "export.done", "{ended}");
         assert!(std::fs::metadata(&output).is_ok_and(|file| file.len() > 0));
     }
+}
 }

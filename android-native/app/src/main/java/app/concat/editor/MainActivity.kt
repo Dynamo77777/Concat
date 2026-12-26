@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         Smoke.run(concat)
+        concat.mcp.restoreIfEnabled()
         // The screen stays on while the engine runs a job (#695).
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
