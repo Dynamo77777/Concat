@@ -274,18 +274,19 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<(), Strin
         None => return Ok(()),
     };
 
-    if let Some(wait) = shared.throttle.wait(peer) {
+    // CORS preflight and OAuth well-known discovery probes do not carry a
+    // Bearer token; answer them directly without counting against auth throttle.
+    if request.method == "OPTIONS" {
+        return write_response(stream, 204, "No Content", &[], b"");
+    }
+    if request.path.starts_with("/.well-known/") {
         return write_response(
             stream,
-            429,
-            "Too Many Requests",
-            &[
-                ("Content-Type", "text/plain; charset=utf-8"),
-                ("Retry-After", &wait.as_secs().max(1).to_string()),
-            ],
-            b"too many failed authentication attempts",
-        )
-        .map(|_| ());
+            404,
+            "Not Found",
+            &[("Content-Type", "text/plain; charset=utf-8")],
+            b"not found",
+        );
     }
 
     let expected = shared
@@ -293,11 +294,26 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<(), Strin
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let presented = bearer_token(request.headers.get("authorization").map(String::as_str));
+    let presented = bearer_token(request.headers.get("authorization").map(String::as_str))
+        .or_else(|| request.headers.get("x-api-key").map(|v| v.trim().to_owned()));
     let ok = presented
         .as_deref()
         .is_some_and(|presented| concat_server::constant_time_eq(presented.as_bytes(), expected.as_bytes()));
-    if !ok {
+    if ok {
+        shared.throttle.succeeded(peer);
+    } else {
+        if let Some(wait) = shared.throttle.wait(peer) {
+            return write_response(
+                stream,
+                429,
+                "Too Many Requests",
+                &[
+                    ("Content-Type", "text/plain; charset=utf-8"),
+                    ("Retry-After", &wait.as_secs().max(1).to_string()),
+                ],
+                b"too many failed authentication attempts",
+            );
+        }
         shared.throttle.failed(peer);
         return write_response(
             stream,
@@ -308,10 +324,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<(), Strin
                 ("WWW-Authenticate", "Bearer"),
             ],
             b"unauthorized",
-        )
-        .map(|_| ());
+        );
     }
-    shared.throttle.succeeded(peer);
 
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/mcp") => handle_streamable_post(stream, request, shared),
@@ -319,10 +333,12 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<(), Strin
             stream,
             405,
             "Method Not Allowed",
-            &[("Allow", "POST, DELETE"), ("Content-Type", "text/plain; charset=utf-8")],
+            &[
+                ("Allow", "POST, DELETE, OPTIONS"),
+                ("Content-Type", "text/plain; charset=utf-8"),
+            ],
             b"method not allowed",
-        )
-        .map(|_| ()),
+        ),
         ("DELETE", "/mcp") => handle_delete(stream, &request, shared),
         ("GET", "/sse") => handle_legacy_sse(stream, shared),
         ("POST", "/messages") => handle_legacy_messages(stream, request, shared),
@@ -332,8 +348,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<(), Strin
             "Not Found",
             &[("Content-Type", "text/plain; charset=utf-8")],
             b"not found",
-        )
-        .map(|_| ()),
+        ),
     }
 }
 
@@ -378,19 +393,36 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
         }
     }
 
-    let content_length = headers
-        .get("content-length")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    if content_length > MAX_BODY {
-        return Err("request body too large".to_owned());
+    if headers
+        .get("expect")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("100-continue"))
+    {
+        let _ = stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .and_then(|_| stream.flush());
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader
-            .read_exact(&mut body)
-            .map_err(|error| format!("could not read request body: {error}"))?;
-    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let body = if is_chunked {
+        read_chunked_body(&mut reader)?
+    } else {
+        let content_length = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        if content_length > MAX_BODY {
+            return Err("request body too large".to_owned());
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader
+                .read_exact(&mut body)
+                .map_err(|error| format!("could not read request body: {error}"))?;
+        }
+        body
+    };
     // drain BufReader by dropping it; we've cloned the stream for writing.
 
     Ok(Some(HttpRequest {
@@ -400,6 +432,51 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
         headers,
         body,
     }))
+}
+
+fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(|error| format!("could not read chunk size: {error}"))?;
+        if n == 0 {
+            return Err("unexpected EOF in chunked body".to_owned());
+        }
+        let hex_part = size_line
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| "invalid chunk size".to_owned())?;
+        if chunk_len == 0 {
+            // Drain optional trailer headers until blank line.
+            loop {
+                let mut trailer = String::new();
+                let n = reader
+                    .read_line(&mut trailer)
+                    .map_err(|error| format!("could not read chunk trailer: {error}"))?;
+                if n == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            return Ok(body);
+        }
+        if body.len().saturating_add(chunk_len) > MAX_BODY {
+            return Err("request body too large".to_owned());
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut body[start..])
+            .map_err(|error| format!("could not read chunk data: {error}"))?;
+        let mut crlf = String::new();
+        reader
+            .read_line(&mut crlf)
+            .map_err(|error| format!("could not read chunk terminator: {error}"))?;
+    }
 }
 
 fn parse_target(target: &str) -> (String, HashMap<String, String>) {
@@ -465,7 +542,10 @@ fn write_response(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<(), String> {
-    let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, X-API-Key\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\n",
+        body.len()
+    );
     for (name, value) in headers {
         head.push_str(name);
         head.push_str(": ");
@@ -543,8 +623,10 @@ fn handle_streamable_post(
         Arc::clone(&entry.cancels)
     };
 
-    if is_notification {
-        Server::handle_notification(&message, &cancels);
+    if is_notification || message.get("method").is_none() {
+        if is_notification {
+            Server::handle_notification(&message, &cancels);
+        }
         return write_response(
             stream,
             202,
@@ -767,7 +849,7 @@ fn has_progress_token(message: &Value) -> bool {
 
 fn write_sse_head(stream: &mut TcpStream, session_id: &str) -> Result<(), String> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nMcp-Session-Id: {session_id}\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nMcp-Session-Id: {session_id}\r\n\r\n"
     );
     stream
         .write_all(head.as_bytes())
@@ -1094,5 +1176,82 @@ mod tests {
             &[("Host", "localhost"), ("Authorization", &format!("Bearer {new}"))],
         );
         assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn options_and_well_known_do_not_trigger_auth_or_throttle() {
+        let server = start_server();
+        for _ in 0..5 {
+            let (status, headers, _) =
+                send_http(server.address(), "OPTIONS /mcp HTTP/1.1", b"", &[("Host", "localhost")]);
+            assert_eq!(status, 204);
+            assert_eq!(headers.get("access-control-allow-origin").map(String::as_str), Some("*"));
+
+            let (status, _, _) = send_http(
+                server.address(),
+                "GET /.well-known/oauth-protected-resource HTTP/1.1",
+                b"",
+                &[("Host", "localhost")],
+            );
+            assert_eq!(status, 404);
+        }
+
+        let body = jsonrpc_request(1, "tools/list", json!({}));
+        let (status, _, _) = send_http(
+            server.address(),
+            "POST /mcp HTTP/1.1",
+            &body,
+            &[("Host", "localhost"), ("Authorization", "Bearer test-token-1234567890")],
+        );
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn valid_token_is_not_blocked_after_failed_attempts() {
+        let server = start_server();
+        let body = jsonrpc_request(1, "tools/list", json!({}));
+        for _ in 0..4 {
+            let (status, _, _) = send_http(
+                server.address(),
+                "POST /mcp HTTP/1.1",
+                &body,
+                &[("Host", "localhost"), ("Authorization", "Bearer wrong-token-000000")],
+            );
+            assert_eq!(status, 401);
+        }
+        // Further bad attempts are throttled with 429.
+        let (status, _, _) = send_http(
+            server.address(),
+            "POST /mcp HTTP/1.1",
+            &body,
+            &[("Host", "localhost"), ("Authorization", "Bearer wrong-token-000000")],
+        );
+        assert_eq!(status, 429);
+
+        // Valid token still succeeds and clears throttle.
+        let (status, _, _) = send_http(
+            server.address(),
+            "POST /mcp HTTP/1.1",
+            &body,
+            &[("Host", "localhost"), ("Authorization", "Bearer test-token-1234567890")],
+        );
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn chunked_body_and_x_api_key_work() {
+        let server = start_server();
+        let payload = jsonrpc_request(1, "tools/list", json!({}));
+        let chunked = format!("{:x}\r\n{}\r\n0\r\n\r\n", payload.len(), String::from_utf8(payload).unwrap());
+        let mut stream = connect(server.address());
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-API-Key: test-token-1234567890\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunked}"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        assert!(raw.contains("project_list"), "{raw}");
     }
 }
